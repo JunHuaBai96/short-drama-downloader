@@ -73,6 +73,43 @@ def detect_platform(text):
     return None, None
 
 
+# ---------------------------------------------------------------------------
+# 统一命名规则
+#   下载分集文件夹 = 剧名原样（如 Divorced in the Morning, Billionaire's Wife by Night）
+#   合成成片文件   = 剧场名-剧名.mp4（如 YourChannel-Divorced in the Morning, ... .mp4）
+# 仅剔除文件系统非法字符，不引入 slug / 额外前缀或后缀。
+# ---------------------------------------------------------------------------
+def safe_fsname(s):
+    """剧名/剧场名 → 合法且可读的文件系统名称。
+    保留原文大小写、空格、逗号、撇号（如 Divorced in the Morning, Billionaire's Wife by Night），
+    仅把 Windows 非法字符替换为空格、折叠多余空白；不引入 slug/前缀/后缀。"""
+    s = str(s or "").strip()
+    s = re.sub(r'[<>:"/\\|?*\x00-\x1f]', " ", s)
+    s = re.sub(r"\s+", " ", s).strip().strip(" .")
+    return s or "未命名"
+
+
+def theater_of(drama):
+    """剧场名：显式 platform_name > platform 映射 > 默认 YourChannel。"""
+    d = drama or {}
+    pn = str(d.get("platform_name") or "").strip()
+    if pn:
+        return safe_fsname(pn)
+    p = str(d.get("platform") or "").strip().lower()
+    return {"yc": "YourChannel", "yourchannel": "YourChannel",
+            "netshort": "NetShort", "narto": "Narto Drama"}.get(p, "YourChannel")
+
+
+def ep_folder_name(drama):
+    """下载分集文件夹名 = 剧名原样（无前缀/后缀/slug）。"""
+    return safe_fsname((drama or {}).get("title"))
+
+
+def full_filename(drama):
+    """合成成片文件名 = 剧场名-剧名.mp4（无额外前缀/后缀）。"""
+    return f"{theater_of(drama)}-{ep_folder_name(drama)}.mp4"
+
+
 NS_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
          "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
 
@@ -792,6 +829,7 @@ class DramaTool:
                 return {"id": pid,
                         "title": playlet.get("title") or f"playlet-{pid}",
                         "official_eps": playlet.get("episodeCount") or len(eps),
+                        "platform": "yc", "platform_name": "YourChannel",
                         "eps": dict(sorted(eps.items()))}
             except Exception as e:
                 last_err = e
@@ -1194,10 +1232,15 @@ class DramaTool:
 
         # 4) concat 流拷贝（清单内路径必须是绝对路径：ffmpeg 以清单文件
         #    所在目录为基准解析相对路径）
+        #    剧名可能含单引号（如 Billionaire's），在 concat 单引号串内需按
+        #    '\'' 转义，否则 ffmpeg 报 "Illegal byte sequence" / 打开失败。
+        def _ffconcat_quote(p):
+            return "'" + str(p).replace(os.sep, "/").replace("'", "'\\''") + "'"
+
         lst = os.path.join(out_dir, "concat.txt")
         with open(lst, "w", encoding="utf-8") as fh:
             for no in eps_sorted:
-                fh.write(f"file '{os.path.abspath(use[no]).replace(os.sep, '/')}'\n")
+                fh.write(f"file {_ffconcat_quote(os.path.abspath(use[no]))}\n")
         cmd = [FFMPEG, "-nostdin", "-y", "-hide_banner", "-loglevel", "error",
                "-fflags", "+genpts",
                "-f", "concat", "-safe", "0", "-i", lst, "-c", "copy",
@@ -1341,7 +1384,7 @@ class Task:
         self.auto_merge = False   # 下载与合成已拆分：下载任务永不自动合成
         self.merge_eps = merge_eps  # 合成任务的分集集号列表（导入文件夹时扫描得到）
         self.mergeable = False    # 下载任务：校验通过且分集齐全 → 可手动合成
-        self.full = ""            # 合成产物 FULL.mp4 路径（合成完成后填充）
+        self.full = ""            # 合成成片（剧场名-剧名.mp4）路径（合成完成后填充）
         self.title = (drama or {}).get("title") or (source[:40] or "未解析")
         self.status = "queued"    # queued/resolving/downloading/verifying/
         #                           merging/done/failed/canceled
@@ -1550,12 +1593,10 @@ class TaskManager:
                                   f"已自动去重跳过")
                     TOOL.log(f"[任务#{task.id}] {task.error}")
                     return
-        # 2) 输出目录
+        # 2) 输出目录（文件夹名 = 剧名原样，无 slug / 前缀 / 后缀）
         if not task.out_dir:
             root = task.out_root or DEFAULT_OUT
-            slug = re.sub(r"[^a-z0-9]+", "-",
-                          task.drama["title"].lower()).strip("-")
-            task.out_dir = os.path.join(root, slug)
+            task.out_dir = os.path.join(root, ep_folder_name(task.drama))
         # 3) 下载 + 校验
         if task.mode == "full":
             task.status = "downloading"
@@ -1602,7 +1643,8 @@ class TaskManager:
             raise RuntimeError("没有可合成的分集：请导入包含 ep01.mp4 等分集的文件夹，"
                                "或先下载一部剧")
         task.total = len(eps)
-        full = os.path.join(task.out_dir, "FULL.mp4")
+        # 成片文件名 = 剧场名-剧名.mp4（无额外前后缀）
+        full = os.path.join(task.out_dir, full_filename(task.drama))
         STATE.status_msg = f"[任务#{task.id}]《{task.title}》合成中 {len(eps)} 集…"
         eps_dict = (task.drama or {}).get("eps") or {}
         file_map = {n: eps_dict[n]["file"] for n in eps
@@ -1617,7 +1659,8 @@ class TaskManager:
         dur = m.group(1) if m else "?"
         task.full = full
         task.mergeable = False   # 合成任务完成后不再标记“可合成”
-        TOOL.log(f"[任务#{task.id}] [合成完成] FULL.mp4 {size//1048576}MB 时长 {dur}")
+        TOOL.log(f"[任务#{task.id}] [合成完成] {os.path.basename(full)} "
+                 f"{size//1048576}MB 时长 {dur}")
         STATE.result = {"type": "merged", "title": task.title,
                         "out": task.out_dir, "full": full,
                         "size_mb": size // 1048576, "duration": dur}
@@ -1796,8 +1839,7 @@ def job_download(payload):
         set_status("请先搜索选定剧目", busy=False)
         return
     out_root = payload.get("out") or os.path.join(os.path.expanduser("~"), "Desktop")
-    slug = re.sub(r"[^a-z0-9]+", "-", drama["title"].lower()).strip("-")
-    out = os.path.join(out_root, slug)
+    out = os.path.join(out_root, ep_folder_name(drama))
     t = Task(drama=drama, out_dir=out, mode="full")
     ok, msg = TMGR.add(t)
     TOOL.log(f"[任务] {msg}")
@@ -1839,9 +1881,10 @@ def scan_episodes(folder):
     return found, skipped
 
 
-def queue_merge(folder, title=None):
+def queue_merge(folder, title=None, theater=None):
     """手动合成入口：扫描文件夹分集并把合成作为独立任务加入队列。
-    返回 (ok, msg)。导入文件夹与「合成已下载目录」共用此逻辑。"""
+    返回 (ok, msg)。导入文件夹与「合成已下载目录」共用此逻辑。
+    theater 为剧场名（成片名前缀），缺省回退到剧目/默认 YourChannel。"""
     folder = (folder or "").strip()
     if not folder:
         return False, "请先选择包含分集的文件夹"
@@ -1856,6 +1899,9 @@ def queue_merge(folder, title=None):
     name = (title or "").strip() or os.path.basename(folder.rstrip("\\/")) or "未命名"
     eps_dict = {n: {"file": eps_map[n]} for n in eps}
     drama = {"title": name, "eps": eps_dict, "official_eps": len(eps)}
+    th = str(theater or "").strip()
+    if th:
+        drama["platform_name"] = safe_fsname(th)
     t = Task(drama=drama, out_dir=folder, mode="merge", merge_eps=eps)
     ok, msg = TMGR.add(t)
     extra = f"（注意：缺集 {holes}）" if holes else ""
@@ -1863,8 +1909,20 @@ def queue_merge(folder, title=None):
         TOOL.log(f"[合成] {msg}：导入文件夹《{name}》 {len(eps)} 集 "
                  f"{os.path.basename(folder)}{extra}")
         return True, (f"任务 #{t.id} 已排队：手动合成《{name}》{len(eps)} 集{extra}"
-                      f" -> {os.path.join(folder, 'FULL.mp4')}")
+                      f" -> {os.path.join(folder, full_filename(drama))}")
     return False, msg
+
+
+def _theater_for_folder(folder):
+    """按文件夹路径推断剧场名：先找输出目录匹配的既有任务，再看当前选中剧目，
+    都没有则回退默认 YourChannel（theater_of 的兜底）。"""
+    norm = lambda p: os.path.normcase(os.path.abspath(p or ""))
+    with TMGR.lock:
+        tasks = list(TMGR.tasks.values())
+    for t in tasks:
+        if t.out_dir and norm(t.out_dir) == norm(folder) and t.drama:
+            return theater_of(t.drama)
+    return theater_of(STATE.current)
 
 
 def job_merge(payload):
@@ -1872,14 +1930,20 @@ def job_merge(payload):
     否则回落当前已下载目录。同步返回 ok/msg 供界面即时反馈。"""
     payload = payload or {}
     folder = payload.get("folder") or ""
+    title = payload.get("title") or ""
+    theater = payload.get("theater") or ""
     if folder:
-        ok, msg = queue_merge(folder, payload.get("title"))
+        # 导入文件夹 / 任务行合成：若未显式给剧场名，尝试从同名下载任务或当前剧目推断
+        if not theater:
+            theater = _theater_for_folder(folder)
+        ok, msg = queue_merge(folder, title, theater)
     else:
         drama, out = STATE.current, STATE.download_dir
         if not out or not os.path.isdir(out):
             ok, msg = False, "请先下载一部剧，或在合成区导入包含分集的文件夹"
         else:
-            ok, msg = queue_merge(out, (drama or {}).get("title"))
+            ok, msg = queue_merge(out, (drama or {}).get("title"),
+                                  theater or theater_of(drama))
     set_status(("[合成] " if ok else "[合成失败] ") + msg, busy=False)
     return {"ok": ok, "msg": msg}
 
@@ -1934,7 +1998,7 @@ th{background:#1b2130;color:#9fb6d9}
 .st{color:#8ea2bd;font-size:13px;margin:6px 0}
 .ok{color:#4fd07a} .warn{color:#ffb14f} .err{color:#ff6b6b}
 </style></head><body>
-<h1>🎬 Short Drama Downloader <small style="font-size:12px;color:#8ea2bd">v2.7.0 · YourChannel · NetShort · Narto Drama 短剧下载与合成（下载/合成独立）</small></h1>
+<h1>🎬 Short Drama Downloader <small style="font-size:12px;color:#8ea2bd">v2.7.1 · YourChannel · NetShort · Narto Drama 短剧下载与合成（下载/合成独立 · 统一命名）</small></h1>
 <div class="row">
   <input id="q" type="text" placeholder="剧名 / 播放页URL（YourChannel·NetShort·Narto Drama）/ playlet_id / 北斗任务链接（多条链接用换行或分号分隔可批量添加任务）">
   <button onclick="doSearch()">搜索</button>
@@ -1942,7 +2006,7 @@ th{background:#1b2130;color:#9fb6d9}
   <button class="gray" onclick="doClearResult()">清除结果</button>
 </div>
 <div class="row">
-  <input id="out" type="text" style="flex:2" placeholder="输出目录（分集下载与合成成片 FULL.mp4 均保存在此）">
+  <input id="out" type="text" style="flex:2" placeholder="输出根目录（剧名建分集文件夹，成片为 剧场名-剧名.mp4 保存在剧名文件夹内）">
   <button class="gray" onclick="pickDir('out')">浏览…</button>
 </div>
 <div class="row" style="border:1px dashed #3a4152;border-radius:6px;padding:8px;background:#161a24">
@@ -1971,7 +2035,7 @@ th{background:#1b2130;color:#9fb6d9}
 <div id="log"></div>
 <p style="color:#66708a;font-size:12px">支持平台：<b>YourChannel</b>（API 直连）、<b>NetShort</b>（播放页链接，签名直链由本机 Edge 解析）、<b>Narto Drama 多剧场</b>（播放页链接直连，含 BibiShort 等 35+ 片源，直链下载）；其余剧场（ShortMax / DramaBox / ReelShort / StardustTV / KalosTV / GoodShort / FlickReels / MoboReels / StoryReel）可识别并跨平台检索，下载适配持续推进。<br>
 提示：剧名搜索为实时检索——北斗任务池（8 平台 × 各 200 条）+ 11 平台上新面板索引 + Narto Drama 站内搜索（免登录，候选可一键「用此剧」）；北斗非 YC 源任务（dramawave / dramabox 等）链接可自动定位到 Narto 对应片源；新剧也可直接粘贴播放页链接或北斗任务链接。Narto 片源直链若被源站 CDN 拦截（实测部分片源返回 428），工具自动降级为站方边缘代理流（与站点播放器行为一致），逐集实时解析、下载失败集可重跑补齐。<br>
-<b style="color:#ffb14f">下载与合成为两个独立流程</b>：「开始下载」/「添加为任务」只下载+校验分集，<b>不会自动合成</b>；下载完成的任务显示「下载完成 · 可合成」并带「合成」按钮，点击后才合成。也可在上方合成区填入/浏览一个包含 ep01.mp4 等分集的文件夹，点「导入文件夹并合成」执行手动合成（成片为该文件夹下的 FULL.mp4）。「下载完成 · 有缺集」表示分集不齐，需补齐后再合成。</p>
+<b style="color:#ffb14f">下载与合成为两个独立流程</b>：「开始下载」/「添加为任务」只下载+校验分集，<b>不会自动合成</b>；下载完成的任务显示「下载完成 · 可合成」并带「合成」按钮，点击后才合成。也可在上方合成区填入/浏览一个包含 ep01.mp4 等分集的文件夹，点「导入文件夹并合成」执行手动合成（成片为该文件夹下的「剧场名-剧名.mp4」）。「下载完成 · 有缺集」表示分集不齐，需补齐后再合成。</p>
 <script>
 let timer=null;
 function fmt(){return (new Date).toLocaleTimeString('zh-CN',{hour12:false})}
@@ -2042,7 +2106,7 @@ async function poll(){
         const op=t.status==='done'||t.status==='failed'||t.status==='canceled'
           ?`${mergeBtn}<button class="gray" onclick=doTaskRemove(this) data-id="${t.id}">移除</button>`
           :`<button class="gray" onclick=doTaskCancel(this) data-id="${t.id}">取消</button>`;
-        const fullCell=(isMerge&&t.full)?`<br><a style="color:#7ab8ff;font-size:11px">FULL.mp4 已生成</a>`:'';
+        const fullCell=(isMerge&&t.full)?`<br><a style="color:#7ab8ff;font-size:11px">${t.full.split(/[\\\\/]/).pop()} 已生成</a>`:'';
         tr.innerHTML=`<td>${t.id}</td><td>${t.title}</td><td style="color:${stColor}">${label}${t.error?'<br><span style="color:#ff6b6b">'+t.error+'</span>':''}</td><td><div style="display:inline-block;vertical-align:middle;width:110px;height:6px;background:#232838;border-radius:3px;overflow:hidden;margin-right:6px"><div style="height:100%;width:${t.pct}%;background:${stColor}"></div></div>${t.done}/${t.total} (${t.pct}%)</td><td>${t.out||'-'}${fullCell}</td><td>${op}</td>`;
         tk.appendChild(tr)}}
   } else {document.getElementById('tasks').style.display='none';tk.dataset.n=''}
