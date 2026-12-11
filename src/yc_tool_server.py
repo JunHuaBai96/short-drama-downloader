@@ -609,9 +609,20 @@ UA = {"User-Agent": "Mozilla/5.0", "Referer": "https://yourchannel.ai/"}
 
 def find_ffmpeg():
     if getattr(sys, "frozen", False):
-        bundled = os.path.join(sys._MEIPASS, "ffmpeg.exe")
-        if os.path.exists(bundled):
-            return bundled
+        # 打包时 binaries 里的 ffmpeg 实际名为 ffmpeg-win-x86_64-v9.0.2.exe，
+        # 不叫 ffmpeg.exe；逐个匹配，避免依赖 imageio_ffmpeg 在 frozen 下
+        # 的路径推导（不同 PyInstaller 版本行为不一致）。
+        meipass = getattr(sys, "_MEIPASS", "")
+        if meipass and os.path.isdir(meipass):
+            for dirpath in (meipass, os.path.join(meipass, "imageio_ffmpeg", "binaries")):
+                try:
+                    for fn in os.listdir(dirpath):
+                        if re.match(r"^ffmpeg.*\.exe$", fn, re.I):
+                            p = os.path.join(dirpath, fn)
+                            if os.path.isfile(p) and os.path.getsize(p) > 1_000_000:
+                                return p
+                except OSError:
+                    pass
     try:
         import imageio_ffmpeg
         return imageio_ffmpeg.get_ffmpeg_exe()
@@ -1095,25 +1106,32 @@ class DramaTool:
             return src          # 修复失败时回退原文件（不影响合成）
         return dst
 
-    def merge(self, out_dir, eps, full_path, progress_fn=None):
+    def merge(self, out_dir, eps, full_path, progress_fn=None, file_map=None):
         """无损合成。流程：探测各集参数 → 以多数派参数为目标，不一致分集
         对齐转码 → 首帧/时基归一 → concat 流拷贝 → 时长校验。
         根因背景：MP4 单视频轨只写一份 SPS/PPS（取自第一集），分集混装
         分辨率/帧率/编码参数时，从切换集开始解码参数错配 → 彩虹噪声/
         黑屏（ffmpeg 软解容忍、常见播放器硬解必坏），播放器反复重建
-        解码器导致卡顿甚至假死。"""
+        解码器导致卡顿甚至假死。
+        file_map: 可选 {集号: 分集绝对路径}，用于导入文件夹里的非标准命名
+                  分集（ep1.mkv 等）；默认按 epNN.mp4 在 out_dir 内查找。"""
         use, tmps = {}, []
         eps_sorted = sorted(eps)
+
+        def src_path(no):
+            if file_map and no in file_map:
+                return file_map[no]
+            return os.path.join(out_dir, f"ep{no:02d}.mp4")
+
         # 缺集会静默合成出不完整成片（concat 跳过不存在文件仍返回 0），先拦住
-        missing = [no for no in eps_sorted
-                   if not os.path.exists(os.path.join(out_dir, f"ep{no:02d}.mp4"))]
+        missing = [no for no in eps_sorted if not os.path.exists(src_path(no))]
         if missing:
             raise RuntimeError(f"缺少分集文件 ep{missing}，请先补齐再合成")
 
         # 1) 参数探测 + 多数派目标
         params, durs = {}, {}
         for no in eps_sorted:
-            p = os.path.join(out_dir, f"ep{no:02d}.mp4")
+            p = src_path(no)
             params[no] = self._probe_params(p)
             durs[no] = self._container_dur(p) or 0.0
             if progress_fn:
@@ -1145,7 +1163,7 @@ class DramaTool:
             p = params[no]
             if not p:
                 continue            # 探测失败的集交由后续 verify 兜底
-            src = os.path.join(out_dir, f"ep{no:02d}.mp4")
+            src = src_path(no)
             if n_off:
                 self._srcp = p
                 dst = os.path.join(out_dir, f"ep{no:02d}._al.mp4")
@@ -1304,11 +1322,15 @@ class TaskCanceled(Exception):
 
 class Task:
     """一部剧的下载任务（独立状态与进度）。
-    mode: full=解析→下载→校验→合成；merge=仅合成既有分集目录"""
+    下载与合成已拆分为两个独立流程：
+      mode=full   —— 解析→下载→校验，终态 done 仅代表“下载完成”，绝不自动合成；
+                     校验通过后 mergeable=True，标记“可手动合成”。
+      mode=merge  —— 仅合成既有分集目录（可来自已下载目录或用户导入的文件夹）。
+    两类任务的 done 语义不同，由 kind/mergeable/full 字段在界面明确区分。"""
     _seq = 0
 
     def __init__(self, drama=None, out_dir=None, source="", mode="full",
-                 out_root=None, auto_merge=True):
+                 out_root=None, auto_merge=False, merge_eps=None):
         Task._seq += 1
         self.id = Task._seq
         self.drama = drama
@@ -1316,12 +1338,15 @@ class Task:
         self.mode = mode
         self.out_dir = out_dir
         self.out_root = out_root
-        self.auto_merge = auto_merge
+        self.auto_merge = False   # 下载与合成已拆分：下载任务永不自动合成
+        self.merge_eps = merge_eps  # 合成任务的分集集号列表（导入文件夹时扫描得到）
+        self.mergeable = False    # 下载任务：校验通过且分集齐全 → 可手动合成
+        self.full = ""            # 合成产物 FULL.mp4 路径（合成完成后填充）
         self.title = (drama or {}).get("title") or (source[:40] or "未解析")
         self.status = "queued"    # queued/resolving/downloading/verifying/
         #                           merging/done/failed/canceled
         self.done = 0
-        self.total = len((drama or {}).get("eps") or {})
+        self.total = len((drama or {}).get("eps") or {}) if not merge_eps else len(merge_eps)
         self.fails, self.bad = [], []
         self.error = ""
         self.created = datetime.now()
@@ -1363,6 +1388,8 @@ class Task:
                 "fails": self.fails, "bad": self.bad,
                 "error": self.error, "out": self.out_dir or "",
                 "mode": self.mode,
+                "mergeable": self.mergeable,   # 下载完成且可合成（仅 full 任务）
+                "full": self.full,             # 合成成片路径（仅 merge 任务完成后）
                 "created": self.created.strftime("%H:%M:%S")}
 
 
@@ -1548,12 +1575,16 @@ class TaskManager:
             official = task.drama["official_eps"]
             got = task.total - len(set(task.fails) | set(task.bad))
             TOOL.log(f"[任务#{task.id}] [完整性] 官方 {official} 集 / 成功 {got} 集")
+            # 下载与合成彻底拆分：下载任务只下载+校验，完成后标记
+            # mergeable，供用户手动发起合成；绝不在此自动调用合成。
+            task.mergeable = not task.fails and not task.bad and got == official
             STATE.result = {"type": "download", "title": task.title,
                             "out": task.out_dir, "official": official,
-                            "got": got, "fails": task.fails, "bad": task.bad}
-            # 4) 合成
-            if task.auto_merge and not task.fails and not task.bad:
-                self._merge(task)
+                            "got": got, "fails": task.fails, "bad": task.bad,
+                            "mergeable": task.mergeable}
+            TOOL.log(f"[任务#{task.id}] [下载完成] 分集已就位，"
+                     f"{'可手动合成' if task.mergeable else '有缺集，请补齐后再合成'}"
+                     f"（未自动合成）")
         elif task.mode == "merge":
             self._merge(task)
         if task.status != "canceled":
@@ -1564,12 +1595,29 @@ class TaskManager:
     def _merge(self, task):
         task.status = "merging"
         self._chk(task)
+        # 分集来源二选一：①导入文件夹时扫描出的 merge_eps；②下载任务的 drama.eps
+        eps = task.merge_eps if task.merge_eps is not None else (
+            (task.drama or {}).get("eps"))
+        if not eps:
+            raise RuntimeError("没有可合成的分集：请导入包含 ep01.mp4 等分集的文件夹，"
+                               "或先下载一部剧")
+        task.total = len(eps)
         full = os.path.join(task.out_dir, "FULL.mp4")
-        size = TOOL.merge(task.out_dir, task.drama["eps"], full)
+        STATE.status_msg = f"[任务#{task.id}]《{task.title}》合成中 {len(eps)} 集…"
+        eps_dict = (task.drama or {}).get("eps") or {}
+        file_map = {n: eps_dict[n]["file"] for n in eps
+                    if n in eps_dict and eps_dict[n].get("file")}
+        size = TOOL.merge(task.out_dir, eps, full, file_map=file_map or None,
+                          progress_fn=lambda no, st, d, t: (
+                              setattr(task, "done", d) or
+                              setattr(STATE, "status_msg",
+                                      f"[任务#{task.id}] 合成中 ep{no:02d} {st}")))
         _rc, err = ff_run([FFMPEG, "-nostdin", "-hide_banner", "-i", full], 120)
         m = re.search(r"Duration: (\S+)", err)
         dur = m.group(1) if m else "?"
-        TOOL.log(f"[任务#{task.id}] [合成] FULL.mp4 {size//1048576}MB 时长 {dur}")
+        task.full = full
+        task.mergeable = False   # 合成任务完成后不再标记“可合成”
+        TOOL.log(f"[任务#{task.id}] [合成完成] FULL.mp4 {size//1048576}MB 时长 {dur}")
         STATE.result = {"type": "merged", "title": task.title,
                         "out": task.out_dir, "full": full,
                         "size_mb": size // 1048576, "duration": dur}
@@ -1740,7 +1788,9 @@ def job_fetch(pid):
 
 
 def job_download(payload):
-    """兼容旧流程：把「当前选中剧目」作为任务加入队列（自动校验+合成）"""
+    """把「当前选中剧目」作为下载任务加入队列。
+    下载任务只负责解析→下载→校验，绝不自动合成；完成后标记 mergeable，
+    由用户手动点击「合成」或导入文件夹另行发起。"""
     drama = STATE.current
     if not drama:
         set_status("请先搜索选定剧目", busy=False)
@@ -1755,23 +1805,83 @@ def job_download(payload):
         set_status(msg, busy=False)
     else:
         STATE.download_dir = out
-        set_status(f"任务 #{t.id} 已排队：《{drama['title']}》"
-                   f"{len(drama['eps'])} 集（并行上限 {TMGR.MAX_PARALLEL}）",
-                   busy=False)
+        set_status(f"任务 #{t.id} 已排队：下载《{drama['title']}》"
+                   f"{len(drama['eps'])} 集（仅下载，不自动合成；"
+                   f"并行上限 {TMGR.MAX_PARALLEL}）", busy=False)
 
 
-def job_merge():
-    """兼容旧流程：把「当前剧目已下载目录」的合成作为任务加入队列"""
-    drama = STATE.current
-    out = STATE.download_dir
-    if not drama or not out or not os.path.isdir(out):
-        set_status("请先完成下载", busy=False)
-        return
-    t = Task(drama=drama, out_dir=out, mode="merge")
+EP_RE = re.compile(r"^ep(\d+)\.(mp4|mkv|ts|avi|mov)$", re.I)
+
+
+def scan_episodes(folder):
+    """扫描文件夹内的分集文件（ep01.mp4 / ep1.mkv …），
+    返回 ({集号: 绝对路径}, 忽略文件数)。同一集多后缀取体积最大者。"""
+    found, skipped = {}, 0
+    if not folder or not os.path.isdir(folder):
+        return found, skipped
+    for fn in os.listdir(folder):
+        m = EP_RE.match(fn)
+        if not m:
+            skipped += 1
+            continue
+        p = os.path.join(folder, fn)
+        try:
+            if not os.path.isfile(p) or os.path.getsize(p) < 100_000:
+                skipped += 1
+                continue
+        except OSError:
+            skipped += 1
+            continue
+        no = int(m.group(1))
+        prev = found.get(no)
+        if not prev or os.path.getsize(p) > os.path.getsize(prev):
+            found[no] = p
+    return found, skipped
+
+
+def queue_merge(folder, title=None):
+    """手动合成入口：扫描文件夹分集并把合成作为独立任务加入队列。
+    返回 (ok, msg)。导入文件夹与「合成已下载目录」共用此逻辑。"""
+    folder = (folder or "").strip()
+    if not folder:
+        return False, "请先选择包含分集的文件夹"
+    if not os.path.isdir(folder):
+        return False, f"文件夹不存在：{folder}"
+    eps_map, skipped = scan_episodes(folder)
+    if len(eps_map) < 2:
+        return False, (f"未在文件夹中找到至少 2 个分集（ep01.mp4 等）：{folder}"
+                       f"（找到 {len(eps_map)} 个，忽略 {skipped} 个文件）")
+    eps = sorted(eps_map)
+    holes = [n for n in range(eps[0], eps[-1] + 1) if n not in eps_map]
+    name = (title or "").strip() or os.path.basename(folder.rstrip("\\/")) or "未命名"
+    eps_dict = {n: {"file": eps_map[n]} for n in eps}
+    drama = {"title": name, "eps": eps_dict, "official_eps": len(eps)}
+    t = Task(drama=drama, out_dir=folder, mode="merge", merge_eps=eps)
     ok, msg = TMGR.add(t)
-    TOOL.log(f"[任务] {msg}")
-    set_status(f"任务 #{t.id} 已排队：合成《{drama['title']}》" if ok else msg,
-               busy=False)
+    extra = f"（注意：缺集 {holes}）" if holes else ""
+    if ok:
+        TOOL.log(f"[合成] {msg}：导入文件夹《{name}》 {len(eps)} 集 "
+                 f"{os.path.basename(folder)}{extra}")
+        return True, (f"任务 #{t.id} 已排队：手动合成《{name}》{len(eps)} 集{extra}"
+                      f" -> {os.path.join(folder, 'FULL.mp4')}")
+    return False, msg
+
+
+def job_merge(payload):
+    """手动合成：优先用 payload.folder（导入的文件夹），
+    否则回落当前已下载目录。同步返回 ok/msg 供界面即时反馈。"""
+    payload = payload or {}
+    folder = payload.get("folder") or ""
+    if folder:
+        ok, msg = queue_merge(folder, payload.get("title"))
+    else:
+        drama, out = STATE.current, STATE.download_dir
+        if not out or not os.path.isdir(out):
+            ok, msg = False, "请先下载一部剧，或在合成区导入包含分集的文件夹"
+        else:
+            ok, msg = queue_merge(out, (drama or {}).get("title"))
+    set_status(("[合成] " if ok else "[合成失败] ") + msg, busy=False)
+    return {"ok": ok, "msg": msg}
 
 
 def job_task_add(payload):
@@ -1824,7 +1934,7 @@ th{background:#1b2130;color:#9fb6d9}
 .st{color:#8ea2bd;font-size:13px;margin:6px 0}
 .ok{color:#4fd07a} .warn{color:#ffb14f} .err{color:#ff6b6b}
 </style></head><body>
-<h1>🎬 Short Drama Downloader <small style="font-size:12px;color:#8ea2bd">v2.6.0 · YourChannel · NetShort · Narto Drama 短剧下载与合成</small></h1>
+<h1>🎬 Short Drama Downloader <small style="font-size:12px;color:#8ea2bd">v2.7.0 · YourChannel · NetShort · Narto Drama 短剧下载与合成（下载/合成独立）</small></h1>
 <div class="row">
   <input id="q" type="text" placeholder="剧名 / 播放页URL（YourChannel·NetShort·Narto Drama）/ playlet_id / 北斗任务链接（多条链接用换行或分号分隔可批量添加任务）">
   <button onclick="doSearch()">搜索</button>
@@ -1835,9 +1945,16 @@ th{background:#1b2130;color:#9fb6d9}
   <input id="out" type="text" style="flex:2" placeholder="输出目录（分集下载与合成成片 FULL.mp4 均保存在此）">
   <button class="gray" onclick="pickDir('out')">浏览…</button>
 </div>
+<div class="row" style="border:1px dashed #3a4152;border-radius:6px;padding:8px;background:#161a24">
+  <span style="color:#7ab8ff;font-size:13px;font-weight:bold">合成（独立流程，需手动触发）</span>
+</div>
 <div class="row">
-  <button class="green" id="bdl" onclick="doDownload()">开始下载</button>
-  <button class="green" id="bmg" onclick="doMerge()">合成为完整视频</button>
+  <input id="mergeFolder" type="text" style="flex:2" placeholder="分集文件夹路径（含 ep01.mp4 等），留空则合成最近下载目录">
+  <button class="gray" onclick="pickDir('mergeFolder')">浏览…</button>
+  <button class="green" id="bmg" onclick="doMerge()">导入文件夹并合成</button>
+</div>
+<div class="row">
+  <button class="green" id="bdl" onclick="doDownload()">开始下载（不自动合成）</button>
   <button class="gray" id="bex" onclick="doExport()">导出日志</button>
   <input id="expath" type="text" style="flex:1" placeholder="日志导出路径（留空=桌面）">
   <button class="gray" onclick="pickDir('expath')">浏览…</button>
@@ -1853,7 +1970,8 @@ th{background:#1b2130;color:#9fb6d9}
 <table id="cands" style="display:none"><thead><tr><th>匹配度</th><th>平台</th><th>剧名</th><th>集数</th><th>playlet_id</th><th></th></tr></thead><tbody></tbody></table>
 <div id="log"></div>
 <p style="color:#66708a;font-size:12px">支持平台：<b>YourChannel</b>（API 直连）、<b>NetShort</b>（播放页链接，签名直链由本机 Edge 解析）、<b>Narto Drama 多剧场</b>（播放页链接直连，含 BibiShort 等 35+ 片源，直链下载）；其余剧场（ShortMax / DramaBox / ReelShort / StardustTV / KalosTV / GoodShort / FlickReels / MoboReels / StoryReel）可识别并跨平台检索，下载适配持续推进。<br>
-提示：剧名搜索为实时检索——北斗任务池（8 平台 × 各 200 条）+ 11 平台上新面板索引 + Narto Drama 站内搜索（免登录，候选可一键「用此剧」）；北斗非 YC 源任务（dramawave / dramabox 等）链接可自动定位到 Narto 对应片源；新剧也可直接粘贴播放页链接或北斗任务链接。Narto 片源直链若被源站 CDN 拦截（实测部分片源返回 428），工具自动降级为站方边缘代理流（与站点播放器行为一致），逐集实时解析、下载失败集可重跑补齐。</p>
+提示：剧名搜索为实时检索——北斗任务池（8 平台 × 各 200 条）+ 11 平台上新面板索引 + Narto Drama 站内搜索（免登录，候选可一键「用此剧」）；北斗非 YC 源任务（dramawave / dramabox 等）链接可自动定位到 Narto 对应片源；新剧也可直接粘贴播放页链接或北斗任务链接。Narto 片源直链若被源站 CDN 拦截（实测部分片源返回 428），工具自动降级为站方边缘代理流（与站点播放器行为一致），逐集实时解析、下载失败集可重跑补齐。<br>
+<b style="color:#ffb14f">下载与合成为两个独立流程</b>：「开始下载」/「添加为任务」只下载+校验分集，<b>不会自动合成</b>；下载完成的任务显示「下载完成 · 可合成」并带「合成」按钮，点击后才合成。也可在上方合成区填入/浏览一个包含 ep01.mp4 等分集的文件夹，点「导入文件夹并合成」执行手动合成（成片为该文件夹下的 FULL.mp4）。「下载完成 · 有缺集」表示分集不齐，需补齐后再合成。</p>
 <script>
 let timer=null;
 function fmt(){return (new Date).toLocaleTimeString('zh-CN',{hour12:false})}
@@ -1869,7 +1987,18 @@ async function doClearResult(){await post('/api/clear_result',{})}
 async function doClearLog(){await post('/api/clear_log',{})}
 async function pickDir(target){const d=await post('/api/pick_dir',{});if(d.path)document.getElementById(target).value=d.path}
 async function doDownload(){await post('/api/download',{out:document.getElementById('out').value})}
-async function doMerge(){await post('/api/merge',{})}
+async function doMerge(){
+  const folder=document.getElementById('mergeFolder').value.trim();
+  const d=await post('/api/merge',{folder:folder});
+  if(d.ok===false)alert('合成无法开始：'+d.msg);
+  poll();
+}
+async function doTaskMerge(el){
+  const folder=el.getAttribute('data-out');
+  const d=await post('/api/merge',{folder:folder});
+  if(d.ok===false)alert('合成无法开始：'+d.msg);
+  poll();
+}
 async function doExport(){const d=await post('/api/export_log',{path:document.getElementById('expath').value});if(d.path)alert('日志已导出:\\n'+d.path)}
 function openDir(){post('/api/open_dir',{out:document.getElementById('out').value})}
 function usePid(el){post('/api/fetch',{id:el.getAttribute('data-pid')})}
@@ -1895,15 +2024,26 @@ async function poll(){
   } else {document.getElementById('cands').style.display='none';tb.dataset.n='0'}
   const tk=document.querySelector('#tasks tbody');const tasks=s.tasks||[];
   if(tasks.length){document.getElementById('tasks').style.display='';
-    const sig=tasks.map(t=>t.id+t.status+t.done+t.total+(t.error||'')).join('|');
+    const sig=tasks.map(t=>t.id+t.status+t.done+t.total+(t.error||'')+(t.mergeable?'M':'')+(t.mode||'')+(t.full||'')).join('|');
     if(tk.dataset.n!==sig){tk.innerHTML='';tk.dataset.n=sig;
       for(const t of tasks){
         const tr=document.createElement('tr');
+        const isMerge=t.mode==='merge';
         const stColor={done:'#4fd07a',failed:'#ff6b6b',canceled:'#8ea2bd'}[t.status]||'#ffb14f';
+        // 明确区分三种“完成”：下载完成(仅分集)、可手动合成、已合成成片
+        let label=t.status;
+        if(t.status==='done'){
+          if(isMerge) label='已合成 ✓';
+          else if(t.mergeable) label='下载完成 · 可合成';
+          else label='下载完成 · 有缺集';
+        }
+        const mergeBtn=(!isMerge && t.status==='done' && t.mergeable)
+          ?`<button class="green" style="padding:4px 10px;font-size:12px;margin-right:4px" onclick=doTaskMerge(this) data-out="${t.out}">合成</button>`:'';
         const op=t.status==='done'||t.status==='failed'||t.status==='canceled'
-          ?`<button class="gray" onclick=doTaskRemove(this) data-id="${t.id}">移除</button>`
+          ?`${mergeBtn}<button class="gray" onclick=doTaskRemove(this) data-id="${t.id}">移除</button>`
           :`<button class="gray" onclick=doTaskCancel(this) data-id="${t.id}">取消</button>`;
-        tr.innerHTML=`<td>${t.id}</td><td>${t.title}</td><td style="color:${stColor}">${t.status}${t.error?'<br><span style="color:#ff6b6b">'+t.error+'</span>':''}</td><td><div style="display:inline-block;vertical-align:middle;width:110px;height:6px;background:#232838;border-radius:3px;overflow:hidden;margin-right:6px"><div style="height:100%;width:${t.pct}%;background:${stColor}"></div></div>${t.done}/${t.total} (${t.pct}%)</td><td>${t.out||'-'}</td><td>${op}</td>`;
+        const fullCell=(isMerge&&t.full)?`<br><a style="color:#7ab8ff;font-size:11px">FULL.mp4 已生成</a>`:'';
+        tr.innerHTML=`<td>${t.id}</td><td>${t.title}</td><td style="color:${stColor}">${label}${t.error?'<br><span style="color:#ff6b6b">'+t.error+'</span>':''}</td><td><div style="display:inline-block;vertical-align:middle;width:110px;height:6px;background:#232838;border-radius:3px;overflow:hidden;margin-right:6px"><div style="height:100%;width:${t.pct}%;background:${stColor}"></div></div>${t.done}/${t.total} (${t.pct}%)</td><td>${t.out||'-'}${fullCell}</td><td>${op}</td>`;
         tk.appendChild(tr)}}
   } else {document.getElementById('tasks').style.display='none';tk.dataset.n=''}
   }catch(e){}
@@ -1988,8 +2128,9 @@ class Handler(BaseHTTPRequestHandler):
                              daemon=True).start()
             self._json({"ok": True})
         elif self.path == "/api/merge":
-            threading.Thread(target=job_merge, daemon=True).start()
-            self._json({"ok": True})
+            # 手动合成：仅扫描+入队，同步返回成功/失败以便界面即时反馈
+            res = job_merge(payload) or {}
+            self._json({"ok": bool(res.get("ok")), "msg": res.get("msg", "")})
         elif self.path == "/api/refresh":
             def work():
                 set_status("刷新北斗任务池…", busy=True)
