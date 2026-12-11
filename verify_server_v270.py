@@ -111,7 +111,7 @@ t_merge_end = wait_task(t_merge["id"], 300) if t_merge else None
 if t_merge_end is None:
     print("  [诊断] /api/merge 返回:", r_merge)
     print("  [诊断] 当前任务:", [(t['id'], t['title'], t['mode'], t['status']) for t in get_tasks()])
-full = os.path.join(FOLDER, "FULL.mp4")
+full = os.path.join(FOLDER, S.full_filename({"title": "import drama", "platform_name": "YourChannel"}))
 full_ok = os.path.exists(full) and os.path.getsize(full) > 100_000
 got = dur(full) if full_ok else 0
 _rc, err = (S.ff_run([F, "-nostdin", "-v", "error", "-i", full, "-f", "null", "-"], 300)
@@ -121,7 +121,7 @@ ok("2.导入文件夹手动合成",
    t_merge_end and t_merge_end["status"] == "done"
    and t_merge_end.get("mode") == "merge" and t_merge_end.get("full")
    and full_ok and abs(got - expect) < 2.0 and ndecode == 0,
-   f"扫描3集(含1集异分辨率) done，FULL={os.path.getsize(full)//1024 if full_ok else 0}KB"
+   f"扫描3集(含1集异分辨率) done，成片={os.path.basename(full)} {os.path.getsize(full)//1024 if full_ok else 0}KB"
    f" 时长 {expect:.1f}->{got:.1f}s 解码错误={ndecode}")
 
 # ===== 3. 下载任务完成后绝不自动合成 =====
@@ -143,13 +143,13 @@ t_dl = S.Task(drama=drama, out_dir=DL_DIR, mode="full")
 ok_add, msg_add = S.TMGR.add(t_dl)
 t_dl_end = wait_task(t_dl.id, 300)
 S.TOOL.download_eps = _real_dl
-dl_full = os.path.join(DL_DIR, "FULL.mp4")
+dl_full = os.path.join(DL_DIR, S.full_filename(drama))
 ok("3.下载不自动合成",
    ok_add and t_dl_end["status"] == "done"
    and t_dl_end["mode"] == "full" and t_dl_end["mergeable"]
    and not os.path.exists(dl_full),
    f"full任务 done，mergeable={t_dl_end.get('mergeable')}，"
-   f"FULL.mp4存在={os.path.exists(dl_full)}（应为False）")
+   f"成片存在={os.path.exists(dl_full)}（应为False）")
 
 # ===== 4. 状态区分：下载完成(可合成) vs 已合成 =====
 info_full = t_dl_end
@@ -171,9 +171,10 @@ while time.time() < end:
         t_btn = mlist[-1]; break
     time.sleep(0.3)
 t_btn_end = wait_task(t_btn["id"], 300) if t_btn else None
+btn_full = os.path.join(DL_DIR, S.full_filename({"title": "download only", "platform_name": "YourChannel"}))
 ok("5.任务行合成按钮", r_btn["ok"] and t_btn_end and t_btn_end["status"] == "done"
-   and os.path.exists(os.path.join(DL_DIR, "FULL.mp4")),
-   f"下载目录再合成 done，FULL={os.path.exists(os.path.join(DL_DIR,'FULL.mp4'))}")
+   and os.path.exists(btn_full),
+   f"下载目录再合成 done，成片={os.path.basename(btn_full)} 存在={os.path.exists(btn_full)}")
 
 # ===== 6. 多任务下载稳定：并行 + 失败隔离 + 去重 =====
 ids0 = {t["id"] for t in get_tasks()}
