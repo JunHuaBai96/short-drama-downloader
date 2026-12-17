@@ -1640,7 +1640,7 @@ class TaskManager:
         eps = task.merge_eps if task.merge_eps is not None else (
             (task.drama or {}).get("eps"))
         if not eps:
-            raise RuntimeError("没有可合成的分集：请导入包含 ep01.mp4 等分集的文件夹，"
+            raise RuntimeError("没有可合成的分集：请导入包含 01.mp4 / ep01.mp4 等分集的文件夹，"
                                "或先下载一部剧")
         task.total = len(eps)
         # 成片文件名 = 剧场名-剧名.mp4（无额外前后缀）
@@ -1852,18 +1852,50 @@ def job_download(payload):
                    f"并行上限 {TMGR.MAX_PARALLEL}）", busy=False)
 
 
-EP_RE = re.compile(r"^ep(\d+)\.(mp4|mkv|ts|avi|mov)$", re.I)
+VIDEO_EXTS = ("mp4", "mkv", "ts", "avi", "mov", "flv", "wmv", "webm", "m4v")
+# 分集文件名解析：
+#   1.mp4 / 01.mkv / 001        -> 纯数字（可带视频扩展名，也可无扩展名）
+#   ep01.mp4 / Ep1.mkv / E02.ts -> ep 前缀（保留既有命名）
+#   episode03.mp4 / s01e04.mp4  -> episode 前缀 / sNNeNN 里取 e 后的集号
+# 只接受"整个主名就是集号"或"上述前缀+集号"，避免把 "poster.jpg"、"batch2.mp4" 误判为分集。
+_EP_NUM = r"(\d{1,4})"
+EP_PATTERNS = [
+    re.compile(r"^ep" + _EP_NUM + r"$", re.I),
+    re.compile(r"^e" + _EP_NUM + r"$", re.I),
+    re.compile(r"^episode[\s_.-]*" + _EP_NUM + r"$", re.I),
+    re.compile(r"^s\d{1,2}[\s_.-]*e" + _EP_NUM + r"$", re.I),
+    re.compile(r"^" + _EP_NUM + r"$"),          # 纯数字
+]
+
+
+def parse_ep_no(fn):
+    """从文件名解析集号，失败返回 None。允许带视频扩展名或无扩展名。"""
+    stem, ext = os.path.splitext(fn)
+    if ext:
+        if ext.lower().lstrip(".") not in VIDEO_EXTS:
+            return None
+        stem = stem
+    # 去掉常见的前后装饰，再逐个模式匹配
+    s = stem.strip()
+    for pat in EP_PATTERNS:
+        m = pat.match(s)
+        if m:
+            no = int(m.group(1))
+            if no > 0:
+                return no
+    return None
 
 
 def scan_episodes(folder):
-    """扫描文件夹内的分集文件（ep01.mp4 / ep1.mkv …），
-    返回 ({集号: 绝对路径}, 忽略文件数)。同一集多后缀取体积最大者。"""
+    """扫描文件夹内的分集文件，返回 ({集号: 绝对路径}, 忽略文件数)。
+    兼容纯数字（1.mp4 / 01）、ep/episode/sNNeNN 前缀与多种视频扩展名。
+    同一集多后缀取体积最大者；小于 100KB 的文件视为非分集忽略。"""
     found, skipped = {}, 0
     if not folder or not os.path.isdir(folder):
         return found, skipped
     for fn in os.listdir(folder):
-        m = EP_RE.match(fn)
-        if not m:
+        no = parse_ep_no(fn)
+        if no is None:
             skipped += 1
             continue
         p = os.path.join(folder, fn)
@@ -1874,7 +1906,6 @@ def scan_episodes(folder):
         except OSError:
             skipped += 1
             continue
-        no = int(m.group(1))
         prev = found.get(no)
         if not prev or os.path.getsize(p) > os.path.getsize(prev):
             found[no] = p
@@ -1892,7 +1923,7 @@ def queue_merge(folder, title=None, theater=None):
         return False, f"文件夹不存在：{folder}"
     eps_map, skipped = scan_episodes(folder)
     if len(eps_map) < 2:
-        return False, (f"未在文件夹中找到至少 2 个分集（ep01.mp4 等）：{folder}"
+        return False, (f"未在文件夹中找到至少 2 个分集（支持 01.mp4 / ep01.mp4 / 纯数字命名）：{folder}"
                        f"（找到 {len(eps_map)} 个，忽略 {skipped} 个文件）")
     eps = sorted(eps_map)
     holes = [n for n in range(eps[0], eps[-1] + 1) if n not in eps_map]
@@ -1998,7 +2029,7 @@ th{background:#1b2130;color:#9fb6d9}
 .st{color:#8ea2bd;font-size:13px;margin:6px 0}
 .ok{color:#4fd07a} .warn{color:#ffb14f} .err{color:#ff6b6b}
 </style></head><body>
-<h1>🎬 Short Drama Downloader <small style="font-size:12px;color:#8ea2bd">v2.7.1 · YourChannel · NetShort · Narto Drama 短剧下载与合成（下载/合成独立 · 统一命名）</small></h1>
+<h1>🎬 Short Drama Downloader <small style="font-size:12px;color:#8ea2bd">v2.7.2 · YourChannel · NetShort · Narto Drama 短剧下载与合成（下载/合成独立 · 统一命名 · 兼容纯数字分集）</small></h1>
 <div class="row">
   <input id="q" type="text" placeholder="剧名 / 播放页URL（YourChannel·NetShort·Narto Drama）/ playlet_id / 北斗任务链接（多条链接用换行或分号分隔可批量添加任务）">
   <button onclick="doSearch()">搜索</button>
@@ -2013,7 +2044,7 @@ th{background:#1b2130;color:#9fb6d9}
   <span style="color:#7ab8ff;font-size:13px;font-weight:bold">合成（独立流程，需手动触发）</span>
 </div>
 <div class="row">
-  <input id="mergeFolder" type="text" style="flex:2" placeholder="分集文件夹路径（含 ep01.mp4 等），留空则合成最近下载目录">
+  <input id="mergeFolder" type="text" style="flex:2" placeholder="分集文件夹路径（含 1.mp4 / ep01.mp4 等，纯数字命名亦可），留空则合成最近下载目录">
   <button class="gray" onclick="pickDir('mergeFolder')">浏览…</button>
   <button class="green" id="bmg" onclick="doMerge()">导入文件夹并合成</button>
 </div>
@@ -2035,7 +2066,7 @@ th{background:#1b2130;color:#9fb6d9}
 <div id="log"></div>
 <p style="color:#66708a;font-size:12px">支持平台：<b>YourChannel</b>（API 直连）、<b>NetShort</b>（播放页链接，签名直链由本机 Edge 解析）、<b>Narto Drama 多剧场</b>（播放页链接直连，含 BibiShort 等 35+ 片源，直链下载）；其余剧场（ShortMax / DramaBox / ReelShort / StardustTV / KalosTV / GoodShort / FlickReels / MoboReels / StoryReel）可识别并跨平台检索，下载适配持续推进。<br>
 提示：剧名搜索为实时检索——北斗任务池（8 平台 × 各 200 条）+ 11 平台上新面板索引 + Narto Drama 站内搜索（免登录，候选可一键「用此剧」）；北斗非 YC 源任务（dramawave / dramabox 等）链接可自动定位到 Narto 对应片源；新剧也可直接粘贴播放页链接或北斗任务链接。Narto 片源直链若被源站 CDN 拦截（实测部分片源返回 428），工具自动降级为站方边缘代理流（与站点播放器行为一致），逐集实时解析、下载失败集可重跑补齐。<br>
-<b style="color:#ffb14f">下载与合成为两个独立流程</b>：「开始下载」/「添加为任务」只下载+校验分集，<b>不会自动合成</b>；下载完成的任务显示「下载完成 · 可合成」并带「合成」按钮，点击后才合成。也可在上方合成区填入/浏览一个包含 ep01.mp4 等分集的文件夹，点「导入文件夹并合成」执行手动合成（成片为该文件夹下的「剧场名-剧名.mp4」）。「下载完成 · 有缺集」表示分集不齐，需补齐后再合成。</p>
+<b style="color:#ffb14f">下载与合成为两个独立流程</b>：「开始下载」/「添加为任务」只下载+校验分集，<b>不会自动合成</b>；下载完成的任务显示「下载完成 · 可合成」并带「合成」按钮，点击后才合成。也可在上方合成区填入/浏览一个包含分集的文件夹（支持 1.mp4 / 01.mkv / ep01.mp4 / Episode 3.mp4 等命名，按集号数字排序），点「导入文件夹并合成」执行手动合成（成片为该文件夹下的「剧场名-剧名.mp4」）。「下载完成 · 有缺集」表示分集不齐，需补齐后再合成。</p>
 <script>
 let timer=null;
 function fmt(){return (new Date).toLocaleTimeString('zh-CN',{hour12:false})}
